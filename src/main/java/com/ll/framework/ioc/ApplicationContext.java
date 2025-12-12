@@ -30,8 +30,9 @@ public class ApplicationContext {
     }
 
     /**
-     * configClasses에 있는 @Configuration붙은 클래스에서
-     * @Bean이 붙은 메서드를 실제로 실행하여 나온 객체를 bean으로 등록하는 함수
+     * TestJacksonConfig클래스를 기준으로 예시
+     * testBaseJavaTimeModule, testBaseObjectMapper를 beanDefinition에 등록만 해둠 (실행x)
+     *
      */
     private void processConfigurationClasses() {
         for (Class<?> configClass : configClasses) {
@@ -41,36 +42,21 @@ public class ApplicationContext {
             // configClass도 bean으로 등록
             String configBeanName = decapitalize(configClass.getSimpleName());
             singletonObjects.put(configBeanName, configInstance);
+            beanDefinitionMap.put(configBeanName, new BeanDefinition(configClass));
 
             for (Method method : configClass.getDeclaredMethods()) {
-                //@Bean이 없으면 패스
-                if(!method.isAnnotationPresent(Bean.class)) {
-                    continue;
-                }
+                //bean이 없는 메서드는 건너뜀
+                if (!method.isAnnotationPresent(Bean.class)) continue;
 
                 String beanName = method.getName();
+                method.setAccessible(true);
 
-                try {
-                    //메서드 매개변수 찾기
-                    Class<?>[] paramTypes = method.getParameterTypes();
-                    //의존성 해결
-                    Object[] args = Arrays.stream(paramTypes)
-                            .map(this::resolveDependency)
-                            .toArray();
-
-                    method.setAccessible(true);
-
-                    //메서드 실행, 결과로 나온 객체가 bean
-                    Object bean = method.invoke(configInstance, args);
-
-                    singletonObjects.put(beanName, bean);
-                    beanDefinitionMap.put(beanName, new BeanDefinition(bean.getClass()));
-
-                } catch (Exception e) {
-                    throw new RuntimeException("@Bean 메서드 실행 실패: " + method, e);
-                }
+                // @Bean 메서드 리턴타입을 beanClass로 저장
+                beanDefinitionMap.put(
+                        beanName,
+                        new BeanDefinition(method.getReturnType(), configInstance, method)
+                );
             }
-
         }
     }
 
@@ -173,7 +159,7 @@ public class ApplicationContext {
             throw new RuntimeException("beanDefinition 없음: " + beanName);
         }
 
-        Object bean = createBean(beanDefinition.getBeanClass());
+        Object bean = createBean(beanDefinition);
         singletonObjects.put(beanName, bean);
 
         return (T) bean;
@@ -195,7 +181,7 @@ public class ApplicationContext {
                     .orElseThrow();
             //생성자의 파라미터 타입 가져오기
             Class<?>[] parameterTypes = constructor.getParameterTypes();
-            //타입중에 클래스가 있으면 클래스 기본 빈 이름으로 바꿔서 컨테이너에서 꺼내거나 새로 생성
+            //타입 기준으로 의존성 해결
             Object[] args = Arrays.stream(parameterTypes)
                     .map(this::resolveDependency)
                     .toArray();
@@ -205,6 +191,30 @@ public class ApplicationContext {
             return constructor.newInstance(args);
         } catch (Exception e) {
             throw new RuntimeException("createBean 실패: " + clazz.getName(), e);
+        }
+    }
+
+    /**
+     * BeanDefinition을 기준으로 메서드 기반, 생성자 기반 분기
+     */
+    private Object createBean(BeanDefinition def) {
+        try {
+            if (def.isFactoryMethod()) {
+                // @Bean 메서드 기반 생성
+                Method m = def.getFactoryMethod();
+
+                Class<?>[] paramTypes = m.getParameterTypes();
+                Object[] args = Arrays.stream(paramTypes)
+                        .map(this::resolveDependency)
+                        .toArray();
+
+                return m.invoke(def.getFactoryInstance(), args);
+            }
+
+            // 기존 생성자 기반 생성
+            return createBean(def.getBeanClass());
+        } catch (Exception e) {
+            throw new RuntimeException("createBean 실패: " + def.getBeanClass().getName(), e);
         }
     }
 
