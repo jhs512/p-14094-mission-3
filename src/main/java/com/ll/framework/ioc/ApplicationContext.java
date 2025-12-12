@@ -1,14 +1,276 @@
 package com.ll.framework.ioc;
 
-public class ApplicationContext {
-    public ApplicationContext(String basePackage) {
+import com.ll.framework.ioc.annotations.Bean;
+import com.ll.framework.ioc.annotations.Component;
+import com.ll.framework.ioc.annotations.Configuration;
 
+import java.io.File;
+import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.util.*;
+
+public class ApplicationContext {
+
+    private final String basePackage;
+    private final Map<String, BeanDefinition> beanDefinitionMap = new HashMap<>();
+    private final Map<String, Object> singletonObjects = new HashMap<>();
+    private final List<Class<?>> configClasses = new ArrayList<>();
+
+    public ApplicationContext(String basePackage) {
+        this.basePackage = basePackage;
     }
 
     public void init() {
+        scanAndRegister(basePackage);
+        processConfigurationClasses();
     }
 
+    /**
+     * TestJacksonConfig클래스를 기준으로 예시
+     * testBaseJavaTimeModule, testBaseObjectMapper를 beanDefinition에 등록만 해둠 (실행x)
+     *
+     */
+    private void processConfigurationClasses() {
+        for (Class<?> configClass : configClasses) {
+            // reflection으로 config 클래스 인스턴스 생성
+            Object configInstance = createBean(configClass);
+
+            // configClass도 bean으로 등록
+            String configBeanName = decapitalize(configClass.getSimpleName());
+            singletonObjects.put(configBeanName, configInstance);
+            beanDefinitionMap.put(configBeanName, new BeanDefinition(configClass));
+
+            for (Method method : configClass.getDeclaredMethods()) {
+                //bean이 없는 메서드는 건너뜀
+                if (!method.isAnnotationPresent(Bean.class)) continue;
+
+                String beanName = method.getName();
+                method.setAccessible(true);
+
+                // @Bean 메서드 리턴타입을 beanClass로 저장
+                beanDefinitionMap.put(
+                        beanName,
+                        new BeanDefinition(method.getReturnType(), configInstance, method)
+                );
+            }
+        }
+    }
+
+    /**   ===== scanAndRegister =====
+     * 1. "com.ll" → "com/ll" 로 바꾼다.
+     *    클래스패스에서 리소스 위치를 찾는다
+     *    ===== scanDirectory =====
+     * 2. 클래스패스에서 해당 디렉토리의 파일 목록을 가져온다.
+     * 3. 재귀적으로 디렉토리를 돌면서 .class 파일을 찾는다.
+     * 4. Class.forName(풀패키지명)으로 로딩.
+     * 5. 인터페이스/추상 클래스는 제외하고, 나머지는 registerBean().
+     * 6. @Component 가 붙은 클래스만 bean등록 대상
+     *    clazz.isAnnotationPresent(Component.class)
+     */
+    private void scanAndRegister(String basePackage) {
+        //com.ll -> com/ll
+        String path = basePackage.replace(".", "/");
+
+        //현재스레드를 기준 + 그 스레드가 속한 환경에 맞게 클래스패스에서 리소스 위치를 찾음
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (cl == null) {
+            cl = this.getClass().getClassLoader();
+        }
+
+        URL url = cl.getResource(path);
+        if (url == null) {
+            throw new RuntimeException("패키지를 찾을 수 없음: " + basePackage);
+        }
+
+        try {
+            //File에는 string이나 URI만 들어갈 수 있음
+            //URL: file:/Users/me/My%20Project/build/classes/com/ll
+            //이 경우URI로 바꾸지 않으면 에러가 난다.
+
+            //URL에는 파일 경로, JAR 내부 경로 등 다양한 형식이 가능하다.
+            //File 시스템에서 사용하는 경로로 안정적으로 변환하려면
+            //URL → URI → File 로 단계적으로 변환해야 한다
+            File rootDir = new File(url.toURI());
+            scanDirectory(rootDir, basePackage);
+        } catch (URISyntaxException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void scanDirectory(File dir, String currentPackage) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+
+        for (File file : files) {
+            if (file.isDirectory()) {
+                String subPackage = currentPackage + "." + file.getName();
+                scanDirectory(file, subPackage);
+            } else if (file.getName().endsWith(".class")) {
+                String className = file.getName().substring(0, file.getName().length() - 6);
+
+                // 내부 클래스(MyClass$1 이런거)는 스킵
+                if (className.contains("$")) continue;
+
+                String fullQualifiedClassName = currentPackage + "." + className;
+
+                try {
+                    Class<?> clazz = Class.forName(fullQualifiedClassName);
+                    //인터페이스, 추상메서드, @Component 안붙어있는애는 패스
+                    if (clazz.isInterface() ||
+                            Modifier.isAbstract(clazz.getModifiers()) ||
+                            !componentExist(clazz)) {
+                        continue;
+                    }
+                    // @Configuration 가진애들 모아두기
+                    if (clazz.isAnnotationPresent(Configuration.class)) {
+                        configClasses.add(clazz);
+                    }
+
+                    //MyShopRepository -> myShopRepository
+                    String simpleName = clazz.getSimpleName();
+                    String beanName = decapitalize(simpleName);
+
+                    registerBean(beanName, clazz);
+
+                } catch (ClassNotFoundException e) {
+                    throw new RuntimeException("클래스 로딩 실패: " + fullQualifiedClassName, e);
+                }
+            }
+        }
+    }
+
+    /**
+     * 이미 생성된 bean이 있으면 바로 반환
+     * 없다면 새로 생성해서 singletonMap에 넣고 반환
+     */
     public <T> T genBean(String beanName) {
-        return null;
+
+        //이미 생성된 bean이 있으면 바로 반환
+        if (singletonObjects.containsKey(beanName)) {
+            return (T) singletonObjects.get(beanName);
+        }
+        //이미 생성된게 없다면 새로 생성해서 singleton에 넣고 반환
+        BeanDefinition beanDefinition = beanDefinitionMap.get(beanName);
+        if (beanDefinition == null) {
+            throw new RuntimeException("beanDefinition 없음: " + beanName);
+        }
+
+        Object bean = createBean(beanDefinition);
+        singletonObjects.put(beanName, bean);
+
+        return (T) bean;
+    }
+
+    /**
+     * 리플렉션을 사용하여 해당 클래스의 생성자를 호출
+     * 스프링 기본값 == 생성자 중에서 매개변수가 가장 많은 것을 호출
+     * 인스턴스를 만들어 반환
+     */
+    private Object createBean(Class<?> clazz) {
+        try {
+            //모든 생성자 찾아오기
+            Constructor<?>[] constructors = clazz.getDeclaredConstructors();
+            //매개변수 제일 많은 생성자 찾기
+            Constructor<?> constructor = Arrays
+                    .stream(constructors)
+                    .max(Comparator.comparingInt(Constructor::getParameterCount))
+                    .orElseThrow();
+            //생성자의 파라미터 타입 가져오기
+            Class<?>[] parameterTypes = constructor.getParameterTypes();
+            //타입 기준으로 의존성 해결
+            Object[] args = Arrays.stream(parameterTypes)
+                    .map(this::resolveDependency)
+                    .toArray();
+            //private 생성자도 접근가능하게 바꿔줌
+            constructor.setAccessible(true);
+            //매개변수로 인스턴스 만들어서 반환
+            return constructor.newInstance(args);
+        } catch (Exception e) {
+            throw new RuntimeException("createBean 실패: " + clazz.getName(), e);
+        }
+    }
+
+    /**
+     * BeanDefinition을 기준으로 메서드 기반, 생성자 기반 분기
+     */
+    private Object createBean(BeanDefinition def) {
+        try {
+            if (def.isFactoryMethod()) {
+                // @Bean 메서드 기반 생성
+                Method m = def.getFactoryMethod();
+
+                Class<?>[] paramTypes = m.getParameterTypes();
+                Object[] args = Arrays.stream(paramTypes)
+                        .map(this::resolveDependency)
+                        .toArray();
+
+                return m.invoke(def.getFactoryInstance(), args);
+            }
+
+            // 기존 생성자 기반 생성
+            return createBean(def.getBeanClass());
+        } catch (Exception e) {
+            throw new RuntimeException("createBean 실패: " + def.getBeanClass().getName(), e);
+        }
+    }
+
+    public void registerBean(String name, Class<?> clazz) {
+        beanDefinitionMap.put(name, new BeanDefinition(clazz));
+    }
+
+    /**
+     * 2단계에서와 달리 타입 기준으로 resolve
+     * 타입 기준으로 genBean
+     */
+    private Object resolveDependency(Class<?> type) {
+        //이미 만들어진 싱글톤 중에 타입 맞는거 찾기
+        for (Object bean : singletonObjects.values()) {
+            //key(beanName) : value(bean)으로 되어있음
+            if(type.isAssignableFrom(bean.getClass())) {
+                return bean;
+            }
+        }
+
+        //아직 안만들어졌으면 BeanDefinition에서 타입 맞는 거 찾아서 생성
+        for (Map.Entry<String, BeanDefinition> entry : beanDefinitionMap.entrySet()) {
+            BeanDefinition definition = entry.getValue();
+            if (type.isAssignableFrom(definition.getBeanClass())) {
+                return genBean(entry.getKey());
+            }
+        }
+        throw new RuntimeException("타입으로 의존성을 해결할 수 없음: " + type.getName());
+    }
+
+    /**
+     * 클래스 맨 앞 글자만 소문자로 바꾸는 함수
+     */
+    private static String decapitalize(String name) {
+        return Character.toLowerCase(name.charAt(0)) + name.substring(1);
+    }
+
+    /**
+     * 클래스의 어노테이션 중에 @Component가 있는지 알려주는 함수
+     */
+    private boolean componentExist(Class<?> clazz) {
+        // 직접 @Component가 붙은 경우
+        if (clazz.isAnnotationPresent(Component.class)) {
+            return true;
+        }
+
+        // 다른 어노테이션이 붙었는데,
+        // 그 어노테이션 타입에 @Component가 붙어있는 경우
+        // (@Service, @Repository, @Configuration 등)
+        for (Annotation annotation : clazz.getAnnotations()) {
+            Class<? extends Annotation> annoType = annotation.annotationType();
+            if (annoType.isAnnotationPresent(Component.class)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
