@@ -41,24 +41,11 @@ public class ApplicationContext {
                 continue;
             }
             createBean(clazz);
-        }
-
-        //메서드 그 자체가 아니라, 그 메서드를실행(invoke)해서 나온 결과물(객체)을 보관
-        Set<Class<?>> configClasses = reflections.getTypesAnnotatedWith(Configuration.class);
-        for (Class<?> clazz : configClasses){
-            Method[] methods = clazz.getDeclaredMethods();
-            for(Method method:methods){
-                if (!method.isAnnotationPresent(Bean.class)) continue;
-                if(!method.getName().equals("testBaseJavaTimeModule")) continue;
-                //method.invoke(method의 인스턴스,method의 인자들)
-                Object instance = beans.get(
-                        Ut.str.lcfirst(clazz.getSimpleName())
-                );
-                beans.put(
-                        Ut.str.lcfirst(method.getName()),
-                        method.invoke(instance));
+            for(Method method : clazz.getDeclaredMethods()){
+                createMethodBean(clazz,method);
             }
         }
+
 
     }
 
@@ -91,4 +78,48 @@ public class ApplicationContext {
     }
 
 
+    @SneakyThrows
+    public Object createMethodBean(Class<?> clazz,Method method){
+        String methodKeyName = Ut.str.lcfirst(method.getName());
+        if (beans.containsKey(methodKeyName)){
+            return beans.get(methodKeyName);
+        }
+
+        //method가 실행되는 위치의 Class instance
+        //여기서는 @Configuration이 붙은 TestJacksonConfig instance
+        Object ClassInstance = createBean(clazz);
+
+        Class<?>[] parameterTypes = method.getParameterTypes();
+        Object[] arguments = new Object[parameterTypes.length];
+        for (int i = 0; i < parameterTypes.length; i++){
+            //테스트 통과용으로 method인스턴스는 method인스턴스만을 인자로 받는다 가정
+            //같은 Configuration안에서만 일어나는 일이라 가정.
+
+            //여기서 requiredType은 JavaTimeModule 일 것이다.
+            Class<?> requiredType = parameterTypes[i];
+
+            //Fix : 전역적인 @Bean Class - method이름 Map을 가지고 여기서 method를 찾을 수 있어야 제대로 기능한다.
+            Method targetMethod = null;
+            for (Method m : clazz.getDeclaredMethods()) {
+                //@bean, 그리고 returnType이 requiredType(JavaTimeModule)인 method를 필터링
+                if (m.isAnnotationPresent(Bean.class) && m.getReturnType().equals(requiredType)) {
+                    targetMethod = m;
+                    break;
+                }
+            }
+            //testBaseJavaTimeModule() 메서드를 "찾아" 인자로 넣어준다.
+            arguments[i] = createMethodBean(clazz,targetMethod);
+        }
+
+        Object invocation =  method.invoke(ClassInstance,arguments);
+        beans.put(
+                Ut.str.lcfirst(method.getName()),
+                invocation
+        );
+
+        return invocation;
+    }
 }
+
+
+
